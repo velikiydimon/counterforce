@@ -93,7 +93,10 @@ class GameTests(unittest.TestCase):
         self.assertEqual(sum(not p.is_bot for p in host.players), 2)
         self.assertEqual([(p.id, p.name) for p in host.players], [(p.id, p.name) for p in client.players])
         host.human.pos.update(1200, 700)
-        client.receive_net(host.snapshot())
+        state = host.snapshot()
+        state["bullets"] = None
+        state["smokes"] = None
+        client.receive_net(state)
         self.assertEqual(client.get_player(host.human.id).pos, host.human.pos)
         host.commands = {str(client.human.id): {'dx': 1, 'dy': 0, 'ts': __import__('time').time()}}
         host.round_state = 'live'

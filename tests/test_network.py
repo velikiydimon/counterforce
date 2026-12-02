@@ -64,6 +64,32 @@ class NetworkTests(unittest.TestCase):
         self.assertTrue(self.fb.login('alice', 'secret')[0])
         self.assertNotIn('secret', json.dumps(self.db.data))
 
+    def test_start_requires_ready_and_returns_frozen_roster(self):
+        code = self.fb.create_lobby('alice')
+        self.fb.join_lobby(code, 'bob')
+        self.assertIsNone(self.fb.start_lobby(code, 'bob'))
+        self.assertIsNone(self.fb.start_lobby(code, 'alice'))
+        self.fb.set_ready(code, 'bob', True)
+        result = self.fb.start_lobby(code, 'alice')
+        self.assertEqual(result['state'], 'starting')
+        self.assertTrue(result['match_id'].startswith('lobby_'))
+        self.assertIsNone(self.fb.set_team(code, 'bob', 'CT'))
+        self.assertFalse(self.fb.join_lobby(code, 'charlie')[0])
+        self.assertEqual(self.fb.get_lobby(code)['match_id'], result['match_id'])
+
+    def test_null_queue_from_realtime_database(self):
+        self.db.data['matchmaking'] = {'queue': None, 'assignments': None}
+        self.assertIsNone(self.fb.matchmake('alice')['match'])
+
+    def test_team_capacity(self):
+        code = self.fb.create_lobby('alice')
+        for index in range(9):
+            self.assertTrue(self.fb.join_lobby(code, f'user{index}', 'CT')[0])
+        players = self.fb.get_lobby(code)['players']
+        self.assertEqual(sum(p['team'] == 'CT' for p in players.values()), 5)
+        self.assertEqual(sum(p['team'] == 'T' for p in players.values()), 5)
+        self.assertFalse(self.fb.join_lobby(code, 'overflow')[0])
+
     def test_lobby_join(self):
         code = self.fb.create_lobby('alice')
         self.assertTrue(self.fb.join_lobby(code, 'bob')[0])

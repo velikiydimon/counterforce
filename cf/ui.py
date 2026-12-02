@@ -602,8 +602,17 @@ class LobbyScreen(MenuScreen):
             self.app.worker.submit(self.app.fb.set_ready, None, self.code, self.app.username, True)
         elif data == "start":
             if self.is_host and self.data:
-                self.app.worker.submit(self.app.fb.set_lobby_state, None, self.code, "starting")
-                self._launch()
+                self.message = "Запуск... Остальные игроки должны нажать ГОТОВ"
+                self.app.worker.submit(self.app.fb.start_lobby, self._started, self.code, self.app.username)
+
+    def _started(self, data):
+        if self.app.screen is not self:
+            return
+        if not isinstance(data, dict):
+            self.message = "Не удалось запустить: проверьте готовность игроков и сеть"
+            return
+        self.data = data
+        self._launch()
 
     def _launch(self):
         if self.launched or not self.data:
@@ -615,7 +624,7 @@ class LobbyScreen(MenuScreen):
         if not names:
             names = [self.app.username]
             teams = {self.app.username: self.team}
-        match_id = "lobby_" + self.code
+        match_id = self.data.get("match_id", "lobby_" + self.code)
         me_team = teams.get(self.app.username, self.team)
         self.app.start_online_game(match_id, me_team, names, teams, is_host=self.is_host,
                                    lobby_code=self.code)

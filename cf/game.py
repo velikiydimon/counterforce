@@ -82,6 +82,10 @@ class Game:
         self.remote_players = {}
         self.started_at = time.time()
         self.stats_sent = False
+        self.net_last_ok = time.monotonic()
+        self.net_status = "Ожидание соединения"
+        self.net_revision = 0
+        self.net_received_revision = -1
         self.net_busy = False
         self.commands = {}
         self.local_action = None
@@ -559,6 +563,8 @@ class Game:
     # ---------- online ----------
     def input_state(self):
         keys = pygame.key.get_pressed()
+        if self.app.screen is not None:
+            return {"dx": 0, "dy": 0, "fire": False, "use": False, "ts": time.time()}
         mx, my = pygame.mouse.get_pos()
         return {"dx": int(keys[pygame.K_d]) - int(keys[pygame.K_a]),
                 "dy": int(keys[pygame.K_s]) - int(keys[pygame.K_w]),
@@ -570,6 +576,8 @@ class Game:
 
     def apply_commands(self, dt):
         for pid, cmd in list(self.commands.items()):
+            if not str(pid).isdigit() or not isinstance(cmd, dict):
+                continue
             p = self.get_player(int(pid))
             if not p or p is self.human or p.is_bot:
                 continue
@@ -584,6 +592,7 @@ class Game:
                     p.shoot(self)
                 if cmd.get("reload"):
                     p.start_reload()
+                p.planting = p.defusing = False
                 if cmd.get("use"):
                     self.human_use(p)
             action = cmd.get("action") or {}
@@ -601,7 +610,8 @@ class Game:
                     self.human = original
 
     def snapshot(self):
-        return {"players": {str(p.id): dict(p.to_net(), money=p.money, armor=p.armor,
+        self.net_revision += 1
+        return {"revision": self.net_revision, "acks": self.seen_actions.copy(),"players": {str(p.id): dict(p.to_net(), money=p.money, armor=p.armor,
                 weapons=p.weapons, ammo=p.ammo, current=p.current, grenades=p.grenades)
                 for p in self.players},
                 "round": self.round_state, "timer": self.round_timer,
@@ -619,37 +629,54 @@ class Game:
         self.net_timer -= dt
         if self.net_timer > 0:
             return
-        self.net_timer = .12
+        self.net_timer = .05
         self.net_busy = True
+        self.net_events.clear()
         snapshot = self.snapshot() if self.is_host else None
         command = self.input_state() if not self.is_host else None
         def exchange():
             if self.is_host:
-                self.server.put(f"matches/{self.match_id}/snapshot", snapshot)
-                return self.server.get(f"matches/{self.match_id}/inputs") or {}
-            self.server.put(f"matches/{self.match_id}/inputs/{self.human.id}", command)
+                result = self.server.put(f"matches/{self.match_id}/snapshot", snapshot)
+                if result is None:
+                    return None
+                inputs = self.server.get(f"matches/{self.match_id}/inputs")
+                if self.server.last_error:
+                    return None
+                if isinstance(inputs, list):
+                    inputs = {str(i): v for i, v in enumerate(inputs) if v is not None}
+                return inputs or {}
+            if self.server.put(f"matches/{self.match_id}/inputs/{self.human.id}", command) is None:
+                return None
             return self.server.get(f"matches/{self.match_id}/snapshot")
         self.app.worker.submit(exchange, self.receive_net)
 
     def receive_net(self, data):
         self.net_busy = False
         if not isinstance(data, dict):
+            self.net_status = self.server.last_error or "Ожидание хоста / повторное подключение"
             return
+        self.net_status = ""
         if self.is_host:
+            self.net_last_ok = time.monotonic()
             self.commands = data
             return
+        revision = data.get("revision", 0)
+        if revision <= self.net_received_revision:
+            return
+        self.net_received_revision = revision
+        self.net_last_ok = time.monotonic()
         self.bullets = []
-        for st in data.get("bullets", []):
+        for st in data.get("bullets") or []:
             b = Bullet((st["x"], st["y"]), math.atan2(st["vy"], st["vx"]),
                        math.hypot(st["vx"], st["vy"]), 0, st["team"], st["owner"])
             b.trail = [b.pos - b.vel * .025, pygame.Vector2(b.pos)]
             self.bullets.append(b)
         self.smokes = []
-        for st in data.get("smokes", []):
+        for st in data.get("smokes") or []:
             smoke = SmokeCloud((st["x"], st["y"]))
             smoke.radius = st["r"]
             self.smokes.append(smoke)
-        for pid, st in data.get("players", {}).items():
+        for pid, st in (data.get("players") or {}).items():
             p = self.get_player(int(pid))
             if not p:
                 continue
@@ -662,7 +689,10 @@ class Game:
             p.angle, p.hp, p.alive = st["a"], st["hp"], st["alive"]
             for attr in ("money", "armor", "weapons", "ammo", "current", "grenades", "kills", "deaths"):
                 if attr in st:
-                    setattr(p, attr, st[attr])
+                    value = st[attr]
+                    if value is None and attr in ("ammo", "grenades"):
+                        value = {}
+                    setattr(p, attr, value)
         self.round_state = data["round"]
         self.round_timer, self.freeze_timer = data["timer"], data["freeze"]
         self.score, self.round_no = data["score"], data["number"]
@@ -773,6 +803,14 @@ class Game:
 
     def draw_hud(self, surf):
         app = self.app
+        if self.online:
+            elapsed = time.monotonic() - self.net_last_ok
+            status = self.net_status
+            if elapsed > 5:
+                status = "Нет обновлений от хоста / Firebase. Переподключение..."
+            if status:
+                label = app.font_small.render(status[:100], True, (255, 140, 80))
+                surf.blit(label, (20, 120))
         # верхняя панель
         bar = pygame.Surface((app.width, 58), pygame.SRCALPHA)
         bar.fill((10, 12, 14, 200))

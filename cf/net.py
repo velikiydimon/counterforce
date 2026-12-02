@@ -28,7 +28,8 @@ def gen_code():
 class Firebase:
     def __init__(self, base=FIREBASE_URL):
         self.base = base.rstrip("/")
-        self.timeout = 8
+        self.timeout = 5
+        self.last_error = ""
 
     def _req(self, method, path, data=None):
         url = f"{self.base}/{path}.json"
@@ -39,9 +40,14 @@ class Firebase:
         req.add_header("Content-Type", "application/json")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                self.last_error = ""
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw else None
-        except (urllib.error.URLError, OSError, ValueError):
+        except urllib.error.HTTPError as exc:
+            self.last_error = "Доступ Firebase запрещён (проверьте Rules)" if exc.code in (401, 403) else f"Firebase HTTP {exc.code}"
+            return None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            self.last_error = f"Нет связи с Firebase: {exc}"
             return None
 
     def get(self, path):
@@ -75,6 +81,46 @@ class Firebase:
                 return True
         except (OSError, ValueError, KeyError):
             return False
+
+    def transaction(self, path, change):
+        """Retry a read/modify/write without losing concurrent lobby changes."""
+        url = f"{self.base}/{path}.json"
+        for _ in range(6):
+            try:
+                req = urllib.request.Request(url, headers={"X-Firebase-ETag": "true"})
+                with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                    current = json.load(response)
+                    etag = response.headers["ETag"]
+                updated = change(current)
+                if updated is None:
+                    return None
+                req = urllib.request.Request(url, method="PUT", data=json.dumps(updated).encode(),
+                    headers={"If-Match": etag, "Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=self.timeout):
+                    return updated
+            except urllib.error.HTTPError as exc:
+                if exc.code == 412:
+                    continue
+                self.last_error = f"Firebase HTTP {exc.code}"
+                return None
+            except (OSError, ValueError, KeyError) as exc:
+                self.last_error = str(exc)
+                return None
+        self.last_error = "Конкурирующее изменение лобби, повторите"
+        return None
+
+    def start_lobby(self, code, username):
+        def start(data):
+            if not data or data.get("host") != username or data.get("state") != "waiting":
+                return None
+            players = data.get("players") or {}
+            if not players or any(not v.get("ready") for v in players.values()
+                                  if v.get("name") != username):
+                return None
+            data["state"] = "starting"
+            data["match_id"] = "lobby_" + secrets.token_hex(12)
+            return data
+        return self.transaction(f"lobbies/{code}", start)
 
     # --- auth ---
     def register(self, username, password):
@@ -162,11 +208,11 @@ class Firebase:
                     etag = response.headers["ETag"]
                 now = time.time()
                 key = _safe_name(username)
-                assignments = data.get("assignments", {})
+                assignments = (data.get("assignments") or {})
                 assigned = assignments.get(key)
                 if assigned and now - assigned.get("ts", 0) < 40:
                     return {"match": assigned, "queue": []}
-                queue = {k: v for k, v in data.get("queue", {}).items()
+                queue = {k: v for k, v in (data.get("queue") or {}).items()
                          if now - v["ts"] < 20}
                 item = queue.get(key, {"name": username, "since": now})
                 item["ts"] = now
@@ -211,51 +257,59 @@ class Firebase:
         return None
 
     def join_lobby(self, code, username, team="T"):
-        code = "".join(ch for ch in code if ch.isdigit())
-        if len(code) != 6:
+        if len(code) != 6 or not code.isascii() or not code.isdigit():
             return False, "Нужны 6 цифр"
-        data = self.get(f"lobbies/{code}")
-        if not data or data.get("state") != "waiting":
-            return False, "Лобби не найдено"
-        players = data.get("players") or {}
-        counts = {t: sum(v.get("team") == t for v in players.values()) for t in ("CT", "T")}
-        if counts.get(team, 0) >= 5:
-            team = "CT" if team == "T" else "T"
-        if len(players) >= 10:
-            return False, "Лобби заполнено"
-        players[_safe_name(username)] = {"name": username, "team": team,
-                                         "ready": False, "ts": int(time.time())}
-        result = self.patch(f"lobbies/{code}", {"players": players})
-        return (True, "OK") if result else (False, "Нет связи с сервером")
+        def join(data):
+            if not data or data.get("state") != "waiting":
+                return None
+            players = data.get("players") or {}
+            key = _safe_name(username)
+            if key in players:
+                return data
+            if len(players) >= 10:
+                return None
+            chosen = team
+            if sum(v.get("team") == chosen for v in players.values()) >= 5:
+                chosen = "CT" if chosen == "T" else "T"
+            players[key] = {"name": username, "team": chosen, "ready": False, "ts": time.time()}
+            data["players"] = players
+            return data
+        result = self.transaction(f"lobbies/{code}", join)
+        return (True, "OK") if result else (False, "Лобби недоступно, заполнено или матч уже начался")
 
     def get_lobby(self, code):
         return self.get(f"lobbies/{code}")
 
     def leave_lobby(self, code, username):
-        safe = _safe_name(username)
-        data = self.get(f"lobbies/{code}")
-        if not data:
-            return
-        players = data.get("players") or {}
-        players.pop(safe, None)
-        if not players:
-            self.delete(f"lobbies/{code}")
-        else:
-            patch = {"players": players}
-            if data.get("host") == username:
-                patch["host"] = next(iter(players.values())).get("name", "")
-            self.patch(f"lobbies/{code}", patch)
+        def leave(data):
+            if not data or data.get("state") != "waiting":
+                return None
+            players = data.get("players") or {}
+            players.pop(_safe_name(username), None)
+            data["players"] = players
+            if not players:
+                data["state"] = "closed"
+            elif data.get("host") == username:
+                data["host"] = next(iter(players.values()))["name"]
+            return data
+        return self.transaction(f"lobbies/{code}", leave)
 
     def set_lobby_state(self, code, state):
         self.patch(f"lobbies/{code}", {"state": state})
 
     def set_team(self, code, username, team):
-        safe = _safe_name(username)
-        lobby = self.get_lobby(code) or {}
-        players = lobby.get("players", {})
-        if sum(v.get("team") == team for k, v in players.items() if k != safe) >= 5:
-            return
-        self.patch(f"lobbies/{code}/players/{safe}", {"team": team})
+        if team not in ("CT", "T"):
+            return None
+        def change(data):
+            if not data or data.get("state") != "waiting":
+                return None
+            players = data.get("players") or {}
+            key = _safe_name(username)
+            if key not in players or sum(v.get("team") == team for k, v in players.items() if k != key) >= 5:
+                return None
+            players[key].update(team=team, ready=False)
+            return data
+        return self.transaction(f"lobbies/{code}", change)
 
     def set_ready(self, code, username, ready):
         safe = _safe_name(username)
